@@ -177,7 +177,7 @@ for (k in 1:10) {
   # Bootstrap Uncertainty Estimation (n = 500)
   # ---------------------------------------------------------------------------
   
-  n_boot     <- 500
+  n_boot     <- 1000
   boot_preds <- matrix(NA, nrow = n_boot, ncol = nrow(val))
   
   for (i in 1:n_boot) {

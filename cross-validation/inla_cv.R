@@ -320,6 +320,24 @@ for (k in 1:10) {
   # Compute Fold-Level Performance Metrics
   # ---------------------------------------------------------------------------
   
+  alpha_level <- 0.05
+  
+  interval_score <- function(y, lower, upper, alpha) {
+    width      <- upper - lower
+    penalty_lo <- (2 / alpha) * pmax(lower - y, 0)
+    penalty_hi <- (2 / alpha) * pmax(y - upper, 0)
+    width + penalty_lo + penalty_hi
+  }
+  
+  y_test  <- val$avg_Log10_NoV
+  
+  val$is_score <- interval_score(
+    y     = y_test,
+    lower = val$q0.025,
+    upper = val$q0.975,
+    alpha = alpha_level
+  )
+  
   resid <- val$avg_Log10_NoV - val$predicted
   mse   <- mean(resid^2,           na.rm = TRUE)
   rmse  <- sqrt(mse)
@@ -330,6 +348,7 @@ for (k in 1:10) {
   corr  <- as.numeric(cor(val$avg_Log10_NoV, val$predicted,
                           use = "complete.obs", method = "pearson"))
   cov   <- COV(val$avg_Log10_NoV, lower = val$q0.025, upper = val$q0.975)
+  is= mean(val$is_score)
   
   metrics_fold <- data.frame(
     Fold  = k,
@@ -340,7 +359,8 @@ for (k in 1:10) {
     BIAS  = bias,
     pBIAS = pbias,
     CORR  = corr,
-    COV   = cov
+    COV   = cov,
+    IS    = is
   )
   
   metrics <- rbind(metrics, metrics_fold)
@@ -388,7 +408,8 @@ summary_metrics <- metrics %>%
     Mean_BIAS     = mean(BIAS),
     Mean_pBIAS    = mean(pBIAS),
     Mean_CORR     = mean(CORR),
-    COV           = coverage_probability
+    COV           = coverage_probability,
+    IS= mean(IS)
   )
 
 print(summary_metrics)

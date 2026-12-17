@@ -2,6 +2,8 @@
 # Norovirus GAM (mgcv) - Spatial Cross-Validation
 # =============================================================================
 
+setwd("~/GitHub/Statistical-Learning-Methods-for-Wastewater-Pathogen-Prediction")
+
 # -----------------------------------------------------------------------------
 # Libraries
 # -----------------------------------------------------------------------------
@@ -119,17 +121,27 @@ cv_start_time <- proc.time()
 for (k in 1:10) {
   
   # Split into training and validation sets
-  train <- subset(nov, folds != k)
-  val   <- subset(nov, folds == k)
+ 
+  # Extract sf subsets first (needed for coordinates)
+  train_sf <- subset(nov, folds != k)
+  val_sf   <- subset(nov, folds == k)
   
-  # Extract coordinates back from geometry
-  train_coords   <- st_coordinates(train)
-  train$Easting  <- train_coords[, 1]
-  train$Northing <- train_coords[, 2]
+  # Extract coordinates from geometry
+  train_coords <- st_coordinates(train_sf)
+  val_coords   <- st_coordinates(val_sf)
   
-  val_coords   <- st_coordinates(val)
-  val$Easting  <- val_coords[, 1]
-  val$Northing <- val_coords[, 2]
+  # Drop geometry and filter complete cases
+  train <- train_sf %>%
+    st_drop_geometry() %>%
+    mutate(Easting  = train_coords[, 1],
+           Northing = train_coords[, 2]) %>%
+    dplyr::filter(complete.cases(dplyr::select(., all_of(vars_used))))
+  
+  val <- val_sf %>%
+    st_drop_geometry() %>%
+    mutate(Easting  = val_coords[, 1],
+           Northing = val_coords[, 2]) %>%
+    dplyr::filter(complete.cases(dplyr::select(., all_of(vars_used))))
   
   # Fit GAM with spatial and temporal smooths
   fit[[k]] <- gam(
@@ -151,10 +163,29 @@ for (k in 1:10) {
   # Predict on validation set with 95% confidence interval
   pred       <- predict(fit[[k]], newdata = val, type = "response", se.fit = TRUE)
   val$predicted <- pred$fit
-  val$se.fit    <- pred$se.fit
-  val$q0.025    <- pred$fit - 1.96 * pred$se.fit
-  val$q0.975    <- pred$fit + 1.96 * pred$se.fit
   
+  n_draws <- 1000
+  
+  # Step 1: Draw replicate coefficient vectors from posterior
+  br <- rmvn(n_draws, coef(fit[[k]]), vcov(fit[[k]]))
+  
+  # Step 2: Get linear predictor matrix for validation set
+  Xp <- predict(fit[[k]], newdata = val, type = "lpmatrix")
+  
+  # Step 3: Compute replicate predictions (epistemic uncertainty)
+  # Result is nrow(val) x n_draws matrix
+  fv <- Xp %*% t(br)
+  
+  # Step 4: Add observation noise (aleatoric uncertainty)
+  yr <- matrix(
+    rnorm(length(fv), fv, sqrt(fit[[k]]$scale)),
+    nrow = nrow(fv),
+    ncol = ncol(fv)
+  )
+  
+  # Step 5: Extract quantiles
+  val$q0.025 <- apply(yr, 1, quantile, probs = 0.025)
+  val$q0.975 <- apply(yr, 1, quantile, probs = 0.975)
   val <- val %>%
     dplyr::select(site_code, s_index, week, Week_date, avg_Log10_NoV, predicted, q0.025, q0.975) %>%
     st_drop_geometry()
@@ -234,4 +265,3 @@ summary_metrics <- metrics %>%
   )
 
 print(summary_metrics)
-

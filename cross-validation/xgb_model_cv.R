@@ -50,6 +50,13 @@ COV <- function(z, lower = NULL, upper = NULL, coverage = NULL) {
   }
 }
 
+# CHANGED: mean interval score (Gneiting & Raftery 2007), as defined in Section 2.6
+INT_SCORE <- function(y, lower, upper, alpha = 0.05) {
+  mean((upper - lower) +
+         (2 / alpha) * pmax(lower - y, 0) +
+         (2 / alpha) * pmax(y - upper, 0), na.rm = TRUE)
+}
+
 # Z-score standardisation applied to specified covariates
 scale_covariates <- function(df, covariates_to_scale) {
   scale <- function(x) (x - mean(x, na.rm = TRUE)) / sd(x, na.rm = TRUE)
@@ -194,29 +201,21 @@ for (k in 1:10) {
   val$predicted <- predict(fit[[k]], newdata = xgb_test)
   
   # ---------------------------------------------------------------------------
-  # Bootstrap Uncertainty Estimation (n = 500)
+  # CHANGED: quantile regression (as described in Section 2.5) replaces the
+  # bootstrap, which gave an interval for the mean. Needs xgboost >= 2.0.
   # ---------------------------------------------------------------------------
   
-  n_boot      <- 500
-  pred_matrix <- matrix(NA, nrow = n_boot, ncol = nrow(X_test))
-  
-  
-  
-  for (i in 1:n_boot) {
-    boot_idx       <- sample(seq_len(nrow(X_train)), replace = TRUE)
-    xgb_train_boot <- xgb.DMatrix(data  = X_train[boot_idx, ],
-                                  label = y_train[boot_idx])
-    model_boot <- xgb.train(
-      params  = params,
-      data    = xgb_train_boot,
-      nrounds = 300,
-      verbose = 0
-    )
-    pred_matrix[i, ] <- predict(model_boot, newdata = xgb_test)
+  fit_quantile <- function(q) {
+    q_params <- modifyList(params, list(objective      = "reg:quantileerror",
+                                        quantile_alpha = q,
+                                        eval_metric    = "quantile"))
+    q_fit <- xgb.train(params = q_params, data = xgb_train, nrounds = 300, verbose = 0)
+    as.numeric(predict(q_fit, newdata = xgb_test))
   }
-  
-  val$q0.025 <- apply(pred_matrix, 2, quantile, probs = 0.025)
-  val$q0.975 <- apply(pred_matrix, 2, quantile, probs = 0.975)
+  q_lo <- fit_quantile(0.025)
+  q_hi <- fit_quantile(0.975)
+  val$q0.025 <- pmin(q_lo, q_hi)  # guards against crossed quantiles
+  val$q0.975 <- pmax(q_lo, q_hi)
   
   val_out <- val %>%
     dplyr::select(site_code, week, avg_Log10_NoV, predicted, q0.025, q0.975)
@@ -237,6 +236,7 @@ for (k in 1:10) {
   corr  <- as.numeric(cor(val$avg_Log10_NoV, val$predicted,
                           use = "complete.obs", method = "pearson"))
   cov   <- COV(val$avg_Log10_NoV, lower = val$q0.025, upper = val$q0.975)
+  is    <- INT_SCORE(val$avg_Log10_NoV, val$q0.025, val$q0.975)  # CHANGED
   
   metrics_fold <- data.frame(
     Fold  = k,
@@ -247,7 +247,8 @@ for (k in 1:10) {
     BIAS  = bias,
     pBIAS = pbias,
     CORR  = corr,
-    COV   = cov
+    COV   = cov,
+    IS    = is
   )
   
   metrics <- rbind(metrics, metrics_fold)
@@ -293,9 +294,8 @@ summary_metrics <- metrics %>%
     Mean_BIAS     = mean(BIAS, na.rm = TRUE),
     Mean_pBIAS    = mean(pBIAS, na.rm = TRUE),
     Mean_CORR     = mean(CORR, na.rm = TRUE),
-    COV           = coverage_probability
+    COV           = coverage_probability,
+    Mean_IS       = mean(IS, na.rm = TRUE)
   )
 
 print(summary_metrics)
-
-
