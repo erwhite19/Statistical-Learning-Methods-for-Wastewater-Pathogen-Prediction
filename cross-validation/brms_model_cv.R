@@ -49,6 +49,13 @@ COV <- function(z, lower = NULL, upper = NULL, coverage = NULL) {
   }
 }
 
+# CHANGED: mean interval score (Gneiting & Raftery 2007), as defined in Section 2.6
+INT_SCORE <- function(y, lower, upper, alpha = 0.05) {
+  mean((upper - lower) +
+         (2 / alpha) * pmax(lower - y, 0) +
+         (2 / alpha) * pmax(y - upper, 0), na.rm = TRUE)
+}
+
 # Z-score standardisation applied to specified covariates
 scale_covariates <- function(df, covariates_to_scale) {
   scale <- function(x) (x - mean(x, na.rm = TRUE)) / sd(x, na.rm = TRUE)
@@ -159,11 +166,12 @@ for (k in 1:10) {
   
   print(summary(fit[[k]]))
   
-  # Extract posterior mean and 95% credible interval
-  fitted_vals  <- fitted(fit[[k]], newdata = val)
-  val$predicted <- fitted_vals[, "Estimate"]
-  val$q0.025    <- fitted_vals[, "Q2.5"]
-  val$q0.975    <- fitted_vals[, "Q97.5"]
+  # CHANGED: fitted() gives an interval for the mean. predict() draws new observations
+  # (adds residual noise), giving a 95% posterior predictive interval.
+  val$predicted <- fitted(fit[[k]], newdata = val)[, "Estimate"]
+  pred_vals     <- predict(fit[[k]], newdata = val, probs = c(0.025, 0.975))
+  val$q0.025    <- pred_vals[, "Q2.5"]
+  val$q0.975    <- pred_vals[, "Q97.5"]
   
   val <- val %>%
     dplyr::select(site_code, week, avg_Log10_NoV, predicted, q0.025, q0.975) %>%
@@ -181,6 +189,7 @@ for (k in 1:10) {
   pbias <- (bias / mean(val$avg_Log10_NoV, na.rm = TRUE)) * 100
   corr  <- cor(val$avg_Log10_NoV, val$predicted, use = "complete.obs", method = "pearson")
   cov   <- COV(val$avg_Log10_NoV, lower = val$q0.025, upper = val$q0.975)
+  is    <- INT_SCORE(val$avg_Log10_NoV, val$q0.025, val$q0.975)  # CHANGED
   
   metrics_fold <- data.frame(
     Fold  = k,
@@ -191,7 +200,8 @@ for (k in 1:10) {
     BIAS  = bias,
     pBIAS = pbias,
     CORR  = corr,
-    COV   = cov
+    COV   = cov,
+    IS    = is
   )
   
   print(metrics_fold)
@@ -240,8 +250,7 @@ summary_metrics <- metrics %>%
     Mean_pBIAS    = mean(pBIAS, na.rm = TRUE),
     Mean_CORR     = mean(CORR, na.rm = TRUE),
     COV           = coverage_probability,
-    Time= 
+    Mean_IS       = mean(IS, na.rm = TRUE)
   )
 
 print(summary_metrics)
-

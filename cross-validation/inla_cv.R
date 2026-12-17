@@ -23,7 +23,8 @@ set.seed(123)
 # -----------------------------------------------------------------------------
 
 nov_df <- readr::read_csv("data/nov_df.csv") %>%
-  dplyr::mutate(row_id = dplyr::row_number())
+  dplyr::mutate(row_id = dplyr::row_number()) %>%
+  dplyr::filter(!is.na(avg_Log10_NoV))  # CHANGED: as in the other scripts
 
 # Ensure no missing coordinates
 coords_master <- nov_df %>%
@@ -131,6 +132,13 @@ formula <- as.formula(
 metrics     <- data.frame()
 predictions <- data.frame()
 
+# CHANGED: one fixed number of weeks for every fold, so a fold with a missing
+# week cannot shift the spatial.field groups
+n_weeks <- max(nov$week)
+stopifnot(all(nov$week %in% seq_len(n_weeks)))
+
+n_samples <- 1000  # CHANGED: posterior predictive draws per observation
+
 # Start timer
 cv_start_time <- proc.time()
 
@@ -177,7 +185,7 @@ for (k in 1:10) {
   # Estimation Stack (Training Data)
   # ---------------------------------------------------------------------------
   
-  n_week_train <- length(unique(train$week))
+  n_week_train <- n_weeks  # CHANGED
   
   s.index_est <- inla.spde.make.index(
     name    = "spatial.field",
@@ -226,7 +234,7 @@ for (k in 1:10) {
   # ---------------------------------------------------------------------------
   
   coords_val  <- as.matrix(st_coordinates(val_sf))
-  n_week_val  <- length(unique(val$week))
+  n_week_val  <- n_weeks  # CHANGED
   
   s.index_val <- inla.spde.make.index(
     name    = "spatial.field",
@@ -240,6 +248,11 @@ for (k in 1:10) {
     group   = val$week,
     n.group = n_week_val
   )
+  
+  # CHANGED: warn if any held-out site falls outside the mesh
+  if (any(abs(Matrix::rowSums(A_val) - 1) > 1e-6)) {
+    warning("Fold ", k, ": some validation sites are outside the mesh")
+  }
   
   stack_val <- inla.stack(
     tag  = "val",
@@ -307,9 +320,39 @@ for (k in 1:10) {
   
   val_idx       <- inla.stack.index(join_stack, tag = "val")$data
   val$predicted <- fit_inla$summary.fitted.values[val_idx, "mean"]
-  val$sd        <- fit_inla$summary.fitted.values[val_idx, "sd"]
-  val$q0.025    <- fit_inla$summary.fitted.values[val_idx, "0.025quant"]
-  val$q0.975    <- fit_inla$summary.fitted.values[val_idx, "0.975quant"]
+  
+  # CHANGED: 95% posterior predictive interval from joint posterior samples.
+  # Each sample holds the linear predictor (mu) at the validation points and the
+  # matching hyperparameters. Adding N(0, sigma_y^2) noise gives draws of a new y.
+  post <- inla.posterior.sample(
+    n           = n_samples,
+    result      = fit_inla,
+    selection   = list(APredictor = val_idx),
+    seed        = 123L,
+    num.threads = "1:1"   # needed for the seed to be reproducible
+  )
+  
+  # Confirm the sampled rows are the validation rows, in the same order
+  stopifnot(identical(
+    as.integer(sub(".*:", "", rownames(post[[1]]$latent))),
+    as.integer(val_idx)
+  ))
+  
+  mu_samp    <- sapply(post, function(x) as.numeric(x$latent))
+  sigma_samp <- sapply(post, function(x) {
+    1 / sqrt(x$hyperpar[["Precision for the Gaussian observations"]])
+  })
+  
+  # Rows = validation observations, columns = draws; each draw uses its own sigma_y
+  y_samp <- mu_samp + matrix(
+    rnorm(length(mu_samp), mean = 0, sd = rep(sigma_samp, each = nrow(mu_samp))),
+    nrow = nrow(mu_samp)
+  )
+  
+  val$sd     <- apply(y_samp, 1, sd)
+  val$q0.025 <- apply(y_samp, 1, quantile, probs = 0.025)
+  val$q0.975 <- apply(y_samp, 1, quantile, probs = 0.975)
+  rm(post, mu_samp, y_samp)
   
   val_out <- val %>%
     dplyr::select(site_code, week, avg_Log10_NoV, predicted, sd, q0.025, q0.975)
@@ -348,7 +391,7 @@ for (k in 1:10) {
   corr  <- as.numeric(cor(val$avg_Log10_NoV, val$predicted,
                           use = "complete.obs", method = "pearson"))
   cov   <- COV(val$avg_Log10_NoV, lower = val$q0.025, upper = val$q0.975)
-  is= mean(val$is_score)
+  is    <- mean(val$is_score, na.rm = TRUE)  # CHANGED
   
   metrics_fold <- data.frame(
     Fold  = k,
@@ -413,4 +456,3 @@ summary_metrics <- metrics %>%
   )
 
 print(summary_metrics)
-

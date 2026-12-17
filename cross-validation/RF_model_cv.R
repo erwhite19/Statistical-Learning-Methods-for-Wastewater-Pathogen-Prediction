@@ -50,6 +50,13 @@ COV <- function(z, lower = NULL, upper = NULL, coverage = NULL) {
   }
 }
 
+# CHANGED: mean interval score (Gneiting & Raftery 2007), as defined in Section 2.6
+INT_SCORE <- function(y, lower, upper, alpha = 0.05) {
+  mean((upper - lower) +
+         (2 / alpha) * pmax(lower - y, 0) +
+         (2 / alpha) * pmax(y - upper, 0), na.rm = TRUE)
+}
+
 # Z-score standardisation applied to specified covariates
 scale_covariates <- function(df, covariates_to_scale) {
   scale <- function(x) (x - mean(x, na.rm = TRUE)) / sd(x, na.rm = TRUE)
@@ -177,26 +184,6 @@ for (k in 1:10) {
   
   predictions <- rbind(predictions, val_out)
   
-  alpha_level <- 0.05
-  
-  interval_score <- function(y, lower, upper, alpha) {
-    width      <- upper - lower
-    penalty_lo <- (2 / alpha) * pmax(lower - y, 0)
-    penalty_hi <- (2 / alpha) * pmax(y - upper, 0)
-    width + penalty_lo + penalty_hi
-  }
-  
-  y_test  <- val$avg_Log10_NoV
-  
-  val$is_score <- interval_score(
-    y     = y_test,
-    lower = val$q0.025,
-    upper = val$q0.975,
-    alpha = alpha_level
-  )
-  
-  mean_is <- mean(val$is_score, na.rm = TRUE)
-  
   # Compute fold-level performance metrics
   resid <- val$avg_Log10_NoV - val$predicted
   mse   <- mean(resid^2,           na.rm = TRUE)
@@ -208,6 +195,7 @@ for (k in 1:10) {
   corr  <- as.numeric(cor(val$avg_Log10_NoV, val$predicted,
                           use = "complete.obs", method = "pearson"))
   cov   <- COV(val$avg_Log10_NoV, lower = val$q0.025, upper = val$q0.975)
+  is    <- INT_SCORE(val$avg_Log10_NoV, val$q0.025, val$q0.975)  # CHANGED
   
   metrics_fold <- data.frame(
     Fold  = k,
@@ -219,9 +207,8 @@ for (k in 1:10) {
     pBIAS = pbias,
     CORR  = corr,
     COV   = cov,
-    IS    = mean_is
+    IS    = is
   )
-  
   
   metrics <- rbind(metrics, metrics_fold)
   message(paste(k, "folds done"))
@@ -268,8 +255,7 @@ summary_metrics <- metrics %>%
     Mean_pBIAS    = mean(pBIAS, na.rm = TRUE),
     Mean_CORR     = mean(CORR, na.rm = TRUE),
     COV           = coverage_probability,
-    IS= mean(IS)
+    Mean_IS       = mean(IS, na.rm = TRUE)
   )
 
 print(summary_metrics)
-

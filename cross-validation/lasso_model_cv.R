@@ -50,6 +50,13 @@ COV <- function(z, lower = NULL, upper = NULL, coverage = NULL) {
   }
 }
 
+# CHANGED: mean interval score (Gneiting & Raftery 2007), as defined in Section 2.6
+INT_SCORE <- function(y, lower, upper, alpha = 0.05) {
+  mean((upper - lower) +
+         (2 / alpha) * pmax(lower - y, 0) +
+         (2 / alpha) * pmax(y - upper, 0), na.rm = TRUE)
+}
+
 # Z-score standardisation applied to specified covariates
 scale_covariates <- function(df, covariates_to_scale) {
   scale <- function(x) (x - mean(x, na.rm = TRUE)) / sd(x, na.rm = TRUE)
@@ -168,7 +175,8 @@ for (k in 1:10) {
   X_test <- X_test[, colnames(X_train), drop = FALSE]
   
   # Fit LASSO with cross-validated lambda
-  fit[[k]]    <- cv.glmnet(X_train, y_train, alpha = 1, family = "gaussian")
+  fit[[k]]    <- cv.glmnet(X_train, y_train, alpha = 1, family = "gaussian",
+                           keep = TRUE)  # CHANGED: keep out-of-fold predictions
   best_lambda <- fit[[k]]$lambda.min
   
   val$predicted <- as.numeric(predict(fit[[k]], s = best_lambda, newx = X_test))
@@ -177,7 +185,7 @@ for (k in 1:10) {
   # Bootstrap Uncertainty Estimation (n = 500)
   # ---------------------------------------------------------------------------
   
-  n_boot     <- 1000
+  n_boot     <- 500
   boot_preds <- matrix(NA, nrow = n_boot, ncol = nrow(val))
   
   for (i in 1:n_boot) {
@@ -187,6 +195,11 @@ for (k in 1:10) {
                              alpha = 1, lambda = best_lambda, family = "gaussian")
     boot_preds[i, ] <- as.numeric(predict(boot_model, s = best_lambda, newx = X_test))
   }
+  
+  # CHANGED: the bootstrap alone gives an interval for the mean. Adding resampled
+  # out-of-fold residuals makes it a 95% prediction interval for a new observation.
+  oof_resid  <- y_train - fit[[k]]$fit.preval[, which(fit[[k]]$lambda == best_lambda)]
+  boot_preds <- boot_preds + sample(oof_resid, length(boot_preds), replace = TRUE)
   
   val$q0.025 <- apply(boot_preds, 2, quantile, probs = 0.025)
   val$q0.975 <- apply(boot_preds, 2, quantile, probs = 0.975)
@@ -211,6 +224,7 @@ for (k in 1:10) {
   corr  <- as.numeric(cor(val$avg_Log10_NoV, val$predicted,
                           use = "complete.obs", method = "pearson"))
   cov   <- COV(val$avg_Log10_NoV, lower = val$q0.025, upper = val$q0.975)
+  is    <- INT_SCORE(val$avg_Log10_NoV, val$q0.025, val$q0.975)  # CHANGED
   
   metrics_fold <- data.frame(
     Fold  = k,
@@ -221,7 +235,8 @@ for (k in 1:10) {
     BIAS  = bias,
     pBIAS = pbias,
     CORR  = corr,
-    COV   = cov
+    COV   = cov,
+    IS    = is
   )
   
   metrics <- rbind(metrics, metrics_fold)
@@ -268,8 +283,8 @@ summary_metrics <- metrics %>%
     Mean_BIAS     = mean(BIAS, na.rm = TRUE),
     Mean_pBIAS    = mean(pBIAS, na.rm = TRUE),
     Mean_CORR     = mean(CORR, na.rm = TRUE),
-    COV           = coverage_probability
+    COV           = coverage_probability,
+    Mean_IS       = mean(IS, na.rm = TRUE)
   )
 
 print(summary_metrics)
-

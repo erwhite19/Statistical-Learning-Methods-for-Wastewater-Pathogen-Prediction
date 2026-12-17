@@ -2,8 +2,6 @@
 # Norovirus GAM (mgcv) - Spatial Cross-Validation
 # =============================================================================
 
-setwd("~/GitHub/Statistical-Learning-Methods-for-Wastewater-Pathogen-Prediction")
-
 # -----------------------------------------------------------------------------
 # Libraries
 # -----------------------------------------------------------------------------
@@ -46,6 +44,13 @@ COV <- function(z, lower = NULL, upper = NULL, coverage = NULL) {
   } else if (!is.null(coverage)) {
     round(mean(coverage, na.rm = TRUE), 4)
   }
+}
+
+# CHANGED: mean interval score (Gneiting & Raftery 2007), as defined in Section 2.6
+INT_SCORE <- function(y, lower, upper, alpha = 0.05) {
+  mean((upper - lower) +
+         (2 / alpha) * pmax(lower - y, 0) +
+         (2 / alpha) * pmax(y - upper, 0), na.rm = TRUE)
 }
 
 # Z-score standardisation applied to specified covariates
@@ -121,31 +126,21 @@ cv_start_time <- proc.time()
 for (k in 1:10) {
   
   # Split into training and validation sets
- 
-  # Extract sf subsets first (needed for coordinates)
-  train_sf <- subset(nov, folds != k)
-  val_sf   <- subset(nov, folds == k)
+  train <- subset(nov, folds != k)
+  val   <- subset(nov, folds == k)
   
-  # Extract coordinates from geometry
-  train_coords <- st_coordinates(train_sf)
-  val_coords   <- st_coordinates(val_sf)
+  # Extract coordinates back from geometry
+  train_coords   <- st_coordinates(train)
+  train$Easting  <- train_coords[, 1]
+  train$Northing <- train_coords[, 2]
   
-  # Drop geometry and filter complete cases
-  train <- train_sf %>%
-    st_drop_geometry() %>%
-    mutate(Easting  = train_coords[, 1],
-           Northing = train_coords[, 2]) %>%
-    dplyr::filter(complete.cases(dplyr::select(., all_of(vars_used))))
-  
-  val <- val_sf %>%
-    st_drop_geometry() %>%
-    mutate(Easting  = val_coords[, 1],
-           Northing = val_coords[, 2]) %>%
-    dplyr::filter(complete.cases(dplyr::select(., all_of(vars_used))))
+  val_coords   <- st_coordinates(val)
+  val$Easting  <- val_coords[, 1]
+  val$Northing <- val_coords[, 2]
   
   # Fit GAM with spatial and temporal smooths
   fit[[k]] <- gam(
-    avg_Log10_NoV ~ -1 +
+    avg_Log10_NoV ~  # CHANGED: intercept restored, matching alpha in Equation 5
       s(Easting, Northing) + s(week) +
       lockdown_step3 + lockdown_step4 + lockdown_planB +
       scale_school_den + scale_carehome_den + scale_mob_7day +
@@ -160,32 +155,17 @@ for (k in 1:10) {
   print(summary(fit[[k]]))
   print(gam.check(fit[[k]]))
   
-  # Predict on validation set with 95% confidence interval
-  pred       <- predict(fit[[k]], newdata = val, type = "response", se.fit = TRUE)
-  val$predicted <- pred$fit
+  # CHANGED: 95% prediction interval by posterior simulation (Section 2.5).
+  # Coefficient draws carry parameter uncertainty; rnorm() adds residual noise.
+  n_sim         <- 1000
+  val$predicted <- as.numeric(predict(fit[[k]], newdata = val, type = "response"))
+  Xp            <- predict(fit[[k]], newdata = val, type = "lpmatrix")
+  beta_sim      <- MASS::mvrnorm(n_sim, coef(fit[[k]]), vcov(fit[[k]]))
+  mu_sim        <- Xp %*% t(beta_sim)
+  y_sim         <- mu_sim + rnorm(length(mu_sim), 0, sqrt(fit[[k]]$sig2))
+  val$q0.025    <- apply(y_sim, 1, quantile, probs = 0.025, na.rm = TRUE)
+  val$q0.975    <- apply(y_sim, 1, quantile, probs = 0.975, na.rm = TRUE)
   
-  n_draws <- 1000
-  
-  # Step 1: Draw replicate coefficient vectors from posterior
-  br <- rmvn(n_draws, coef(fit[[k]]), vcov(fit[[k]]))
-  
-  # Step 2: Get linear predictor matrix for validation set
-  Xp <- predict(fit[[k]], newdata = val, type = "lpmatrix")
-  
-  # Step 3: Compute replicate predictions (epistemic uncertainty)
-  # Result is nrow(val) x n_draws matrix
-  fv <- Xp %*% t(br)
-  
-  # Step 4: Add observation noise (aleatoric uncertainty)
-  yr <- matrix(
-    rnorm(length(fv), fv, sqrt(fit[[k]]$scale)),
-    nrow = nrow(fv),
-    ncol = ncol(fv)
-  )
-  
-  # Step 5: Extract quantiles
-  val$q0.025 <- apply(yr, 1, quantile, probs = 0.025)
-  val$q0.975 <- apply(yr, 1, quantile, probs = 0.975)
   val <- val %>%
     dplyr::select(site_code, s_index, week, Week_date, avg_Log10_NoV, predicted, q0.025, q0.975) %>%
     st_drop_geometry()
@@ -202,6 +182,7 @@ for (k in 1:10) {
   pbias <- (bias / mean(val$avg_Log10_NoV, na.rm = TRUE)) * 100
   corr  <- cor(val$avg_Log10_NoV, val$predicted, use = "complete.obs", method = "pearson")
   cov   <- COV(val$avg_Log10_NoV, lower = val$q0.025, upper = val$q0.975)
+  is    <- INT_SCORE(val$avg_Log10_NoV, val$q0.025, val$q0.975)  # CHANGED
   
   metrics_fold <- data.frame(
     Fold  = k,
@@ -212,7 +193,8 @@ for (k in 1:10) {
     BIAS  = bias,
     pBIAS = pbias,
     CORR  = corr,
-    COV   = cov
+    COV   = cov,
+    IS    = is
   )
   
   print(metrics_fold)
@@ -261,7 +243,8 @@ summary_metrics <- metrics %>%
     Mean_BIAS     = mean(BIAS, na.rm = TRUE),
     Mean_pBIAS    = mean(pBIAS, na.rm = TRUE),
     Mean_CORR     = mean(CORR, na.rm = TRUE),
-    COV           = coverage_probability
+    COV           = coverage_probability,
+    Mean_IS       = mean(IS, na.rm = TRUE)
   )
 
 print(summary_metrics)
